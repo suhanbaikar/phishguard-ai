@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PhishGuard</title>
+  <script src="https://unpkg.com/html5-qrcode"></script>
+  <style>
+    body{font-family:system-ui;background:#0b1120;color:#e2e8f0;max-width:640px;margin:24px auto;padding:0 16px}
+    .card{background:#131c31;border:1px solid #24324d;border-radius:12px;padding:18px;margin-bottom:14px}
+    input,button{width:100%;padding:12px;border-radius:8px;margin-top:8px;box-sizing:border-box}
+    button{background:#38bdf8;color:#0b1120;font-weight:700;border:0}
+    .safe{color:#10b981}.phish{color:#ef4444}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>PhishGuard · {{ model_name }}</h2>
+    <a href="/admin" style="color:#38bdf8">Admin Dashboard</a>
+    <form id="f" method="POST">
+      <input id="u" name="url" placeholder="https://example.com" required>
+      <input type="hidden" id="s" name="source" value="web">
+      <button>Scan URL</button>
+    </form>
+    <p style="color:#94a3b8">QR Image: <input type="file" id="qr" accept="image/*"></p>
+    <div id="reader" style="display:none"></div>
+    <div id="qrs"></div>
+    {% if error %}<p class="phish">{{ error }}</p>{% endif %}
+  </div>
+  {% if result %}
+  <div class="card">
+    <h3 class="{{ 'phish' if result.verdict=='PHISHING' else 'safe' }}">{{ result.verdict }} ({{ result.risk_score }}%)</h3>
+    <div>{{ result.url }}</div>
+    <ul>{% for x in result.reasons %}<li>{{ x }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  <script>
+    qr.onchange = e => {
+      if (!e.target.files[0]) return;
+      const h = new Html5Qrcode("reader");
+      qrs.textContent = "Scanning...";
+      h.scanFile(e.target.files[0], true)
+        .then(t => { u.value = t; s.value = "qr"; f.submit(); })
+        .catch(() => qrs.textContent = "No QR found");
+    };
+  </script>
+</body>
+</html>
