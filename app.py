@@ -1,355 +1,427 @@
 import csv
 import io
 import os
-import re
 import sqlite3
+import sys
+import traceback
 from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import urlparse
 
-import joblib
 import numpy as np
-import pandas as pd
-from flask import Flask, Response, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, render_template_string, request, send_file
 from sklearn.ensemble import RandomForestClassifier
 
-APP_DIR = Path(__file__).resolve().parent
-BUNDLE_PATH = APP_DIR / "phishing_bundle_v1.joblib"
+app = Flask(__name__)
 
-SUSPICIOUS_TOKENS = {
-    "login", "verify", "update", "signin", "confirm", "password",
-    "free", "bonus", "prize", "wallet", "kyc", "account", "security",
-}
-RISKY_TLDS = {".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".zip"}
+DB_PATH = os.environ.get("SCAN_DB_PATH", "scan_logs.db")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 
+MODEL_NAME = "Random Forest (runtime fallback)"
 
-def _fallback_extract_features(raw_url: str) -> dict:
-    u = (raw_url or "").strip()
-    if u and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
-        u = "http://" + u
-    parsed = urlparse(u)
-    host = (parsed.hostname or "").lower()
-    path = (parsed.path or "").lower()
-    query = (parsed.query or "").lower()
-    full = u.lower()
-    tld = "." + host.rsplit(".", 1)[-1] if "." in host else ""
-    words = set(re.findall(r"[a-z0-9]+", f"{host} {path} {query}"))
-    host_parts = [p for p in host.split(".") if p]
+FEATURE_COLUMNS = [
+    "url_len",
+    "host_len",
+    "num_dots",
+    "num_hyphens",
+    "num_digits",
+    "has_at",
+    "has_ip",
+    "is_https",
+    "suspicious_tld",
+    "suspicious_keywords",
+]
 
-    return {
-        "url_len": float(len(full)),
-        "dots": float(full.count(".")),
-        "query_len": float(len(query)),
-        "is_https": float(parsed.scheme == "https"),
-        "is_ip_host": float(bool(re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host))),
-        "is_punycode": float("xn--" in host),
-        "suspicious_tokens": float(len(words & SUSPICIOUS_TOKENS)),
-        "subdomain_depth": float(max(0, len(host_parts) - 2)),
-        "has_at_symbol": float("@" in full),
-        "hyphen_count": float(host.count("-")),
-        "digit_count": float(sum(ch.isdigit() for ch in full)),
-        "path_depth": float(len([seg for seg in path.split("/") if seg])),
-        "risky_tld": float(tld in RISKY_TLDS),
-        "has_port": float(parsed.port is not None),
-    }
+SUSPICIOUS_TLDS = {".tk", ".ml", ".ga", ".cf", ".gq", ".xyz", ".top", ".zip", ".click"}
+SUSPICIOUS_KEYWORDS = (
+    "login",
+    "verify",
+    "update",
+    "secure",
+    "account",
+    "banking",
+    "wallet",
+    "confirm",
+    "signin",
+    "auth",
+)
 
 
-def _get_feature_extractor():
-    try:
-        from features import extract_features  # type: ignore
-        return extract_features
-    except Exception:
-        return _fallback_extract_features
+def _extract_features(url: str) -> list[float]:
+    raw = (url or "").strip()
+    lower = raw.lower()
+    parsed = urlparse(lower if "://" in lower else f"http://{lower}")
+    host = (parsed.hostname or "").strip()
 
+    parts = host.split(".")
+    tld = f".{parts[-1]}" if len(parts) >= 2 else ""
+    is_ip = 1.0 if host.replace(".", "").isdigit() and len(parts) == 4 else 0.0
 
-def _to_numeric_row(raw_url: str) -> dict:
-    extract_fn = _get_feature_extractor()
-    feat = extract_fn(raw_url)
-    if isinstance(feat, tuple):
-        feat = feat[0]
-    if not isinstance(feat, dict):
-        return {"value": float(feat)}
-
-    row = {}
-    for key, val in feat.items():
-        if isinstance(val, bool):
-            row[str(key)] = float(int(val))
-        elif isinstance(val, (int, float, np.number)):
-            fval = float(val)
-            row[str(key)] = 0.0 if np.isnan(fval) or np.isinf(fval) else fval
-        elif isinstance(val, dict):
-            for sub_k, sub_v in val.items():
-                if isinstance(sub_v, (int, float, bool, np.number)):
-                    fval = float(sub_v)
-                    row[f"{key}_{sub_k}"] = 0.0 if np.isnan(fval) or np.isinf(fval) else fval
-    return row
-
-
-def _build_fallback_bundle() -> dict:
-    safe_urls = [f"https://www.example{i}.org/docs/guide?page={i}" for i in range(1, 40)]
-    phish_urls = [
-        f"http://secure-login-verify-{i}.tk/auth?kyc=1" for i in range(1, 40)
+    return [
+        float(len(raw)),
+        float(len(host)),
+        float(host.count(".")),
+        float(host.count("-")),
+        float(sum(ch.isdigit() for ch in raw)),
+        1.0 if "@" in raw else 0.0,
+        is_ip,
+        1.0 if parsed.scheme == "https" else 0.0,
+        1.0 if tld in SUSPICIOUS_TLDS else 0.0,
+        float(sum(1 for kw in SUSPICIOUS_KEYWORDS if kw in lower)),
     ]
-    rows = [(_to_numeric_row(u), 0) for u in safe_urls] + [
-        (_to_numeric_row(u), 1) for u in phish_urls
+
+
+def _build_fallback_model() -> RandomForestClassifier:
+    samples = [
+        # Safe-like URLs (0)
+        "https://github.com",
+        "https://www.python.org/doc",
+        "https://developer.mozilla.org/en-US/docs/Web",
+        "https://stackoverflow.com/questions",
+        "https://www.wikipedia.org/wiki/URL",
+        "https://docs.render.com/web-services",
+        "https://www.example1.org/docs",
+        "https://mu.ac.in",
+        # Phishing-like URLs (1)
+        "http://secure-login-verify.tk/auth",
+        "http://login-verify-1.tk/auth",
+        "http://paypal--accounts.com/signin",
+        "http://192.168.1.50/verify/account",
+        "http://update-banking-auth.xyz/confirm",
+        "http://free-wallet-signin.gq/login",
+        "http://user@account-security-check.ml/update",
+        "http://support-confirm-id.cf/auth",
     ]
-    X = pd.DataFrame([r[0] for r in rows]).fillna(0.0)
-    X = X.select_dtypes(include=[np.number])
-    y = np.array([r[1] for r in rows], dtype=int)
-
-    clf = RandomForestClassifier(n_estimators=50, random_state=42)
-    clf.fit(X, y)
-
-    return {
-        "model": clf,
-        "feature_names": list(X.columns),
-        "threshold": 0.5,
-        "model_name": "Random Forest (runtime fallback)",
-    }
+    labels = [0] * 8 + [1] * 8
+    X = np.array([_extract_features(u) for u in samples], dtype=np.float64)
+    clf = RandomForestClassifier(n_estimators=80, random_state=42)
+    clf.fit(X, labels)
+    return clf
 
 
-def _load_bundle() -> dict:
-    if BUNDLE_PATH.exists():
-        try:
-            bundle = joblib.load(BUNDLE_PATH)
-            if isinstance(bundle, dict) and "model" in bundle:
-                bundle.setdefault("threshold", 0.5)
-                bundle.setdefault("model_name", "PhishGuard Bundle v1")
-                return bundle
-        except Exception as exc:
-            print(f"[WARN] Failed to load {BUNDLE_PATH}: {exc}. Using runtime fallback.")
-    else:
-        print(f"[WARN] {BUNDLE_PATH} not found. Using runtime fallback.")
-    return _build_fallback_bundle()
+MODEL = _build_fallback_model()
 
 
-BUNDLE = _load_bundle()
-
-
-def _init_db_path() -> Path:
-    for candidate in (APP_DIR / "scan_logs.db", Path("/tmp/scan_logs.db")):
-        try:
-            conn = sqlite3.connect(candidate)
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS scan_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    label TEXT NOT NULL,
-                    risk_score REAL NOT NULL,
-                    model_name TEXT NOT NULL
-                )
-                """
-            )
-            conn.commit()
-            conn.close()
-            return candidate
-        except Exception:
-            continue
-    return Path("/tmp/scan_logs.db")
-
-
-DB_PATH = _init_db_path()
-
-
-def _log_scan(source: str, target: str, label: str, risk_score: float) -> None:
-    try:
-        conn = sqlite3.connect(DB_PATH)
+def _init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
-            INSERT INTO scan_logs (created_at, source, target, label, risk_score, model_name)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                datetime.now(timezone.utc).isoformat(),
-                source,
-                target[:500],
-                label,
-                round(float(risk_score), 4),
-                str(BUNDLE.get("model_name", "unknown")),
-            ),
+            CREATE TABLE IF NOT EXISTS scan_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_utc TEXT NOT NULL,
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                label TEXT NOT NULL,
+                risk_score REAL NOT NULL,
+                model_name TEXT NOT NULL
+            )
+            """
         )
         conn.commit()
-        conn.close()
-    except Exception as exc:
-        print(f"[WARN] Failed to write scan log: {exc}")
 
 
-def _predict_url(raw_url: str) -> dict:
-    row = _to_numeric_row(raw_url)
-    feature_names = BUNDLE.get("feature_names") or list(row.keys())
-    X = pd.DataFrame([{col: row.get(col, 0.0) for col in feature_names}]).fillna(0.0)
-    X = X.select_dtypes(include=[np.number])
+def _log_scan(source: str, target: str, label: str, risk_score: float, model_name: str) -> None:
+    _init_db()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO scan_logs (created_utc, source, target, label, risk_score, model_name)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (now, source, target, label, round(float(risk_score), 4), model_name),
+        )
+        conn.commit()
 
-    model = BUNDLE["model"]
-    threshold = float(BUNDLE.get("threshold", 0.5))
 
-    if hasattr(model, "predict_proba"):
-        proba = float(model.predict_proba(X)[0][1])
-    else:
-        pred = int(model.predict(X)[0])
-        proba = 1.0 if pred == 1 else 0.0
+def _predict_url(url: str) -> dict:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("URL is empty")
 
-    label = "phishing" if proba >= threshold else "safe"
+    X = np.array([_extract_features(cleaned)], dtype=np.float64)
+    proba = MODEL.predict_proba(X)[0]
+    risk_score = float(proba[1]) if len(proba) > 1 else float(MODEL.predict(X)[0])
+    label = "phishing" if risk_score >= 0.5 else "safe"
+
     return {
-        "url": raw_url,
+        "url": cleaned,
         "label": label,
-        "risk_score": round(proba, 4),
-        "model_name": BUNDLE.get("model_name", "unknown"),
+        "risk_score": round(risk_score, 2),
+        "model_name": MODEL_NAME,
     }
 
 
 def _decode_qr_bytes(file_bytes: bytes) -> str | None:
+    if not file_bytes:
+        return None
+
+    # 1. Primary: zxing-cpp + Pillow (handles borderless & dense QRs well)
+    try:
+        import zxingcpp  # type: ignore
+        from PIL import Image, ImageOps  # type: ignore
+
+        pil_img = Image.open(io.BytesIO(file_bytes))
+        pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+
+        variants = [
+            pil_img,
+            ImageOps.expand(pil_img, border=60, fill=(255, 255, 255)),
+            ImageOps.expand(pil_img.convert("L"), border=60, fill=255).convert("RGB"),
+        ]
+        for variant in variants:
+            results = zxingcpp.read_barcodes(variant)
+            for res in results:
+                if res.text and res.text.strip():
+                    return res.text.strip()
+    except Exception as exc:
+        print(f"[WARN] zxing-cpp QR decode skipped/failed: {exc}", file=sys.stderr, flush=True)
+
+    # 2. Fallback: OpenCV multi-pass with border padding, Otsu threshold & upscaling
     try:
         import cv2  # type: ignore
 
         arr = np.frombuffer(file_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is not None:
-            detector = cv2.QRCodeDetector()
-            data, _, _ = detector.detectAndDecode(img)
-            if data:
+        if img is None:
+            return None
+
+        detector = cv2.QRCodeDetector()
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+        padded_color = cv2.copyMakeBorder(
+            img, 60, 60, 60, 60, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+        )
+        padded_thresh = cv2.copyMakeBorder(
+            thresh, 60, 60, 60, 60, cv2.BORDER_CONSTANT, value=255
+        )
+
+        candidates = [
+            img,
+            padded_color,
+            padded_thresh,
+            cv2.resize(padded_thresh, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_NEAREST),
+        ]
+
+        for candidate in candidates:
+            data, _, _ = detector.detectAndDecode(candidate)
+            if data and data.strip():
                 return data.strip()
-    except Exception:
-        pass
+
+            ok, decoded_info, _, _ = detector.detectAndDecodeMulti(candidate)
+            if ok and decoded_info:
+                for item in decoded_info:
+                    if item and item.strip():
+                        return item.strip()
+    except Exception as exc:
+        print(f"[WARN] OpenCV QR decode failed: {exc}", file=sys.stderr, flush=True)
+
     return None
 
 
-app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+def _check_admin_auth() -> bool:
+    if not ADMIN_KEY:
+        return True
+    provided = request.args.get("key") or request.headers.get("X-Admin-Key", "")
+    return provided == ADMIN_KEY
 
-INDEX_HTML = """
-<!doctype html>
-<html lang="en">
+
+INDEX_HTML = """<!doctype html>
+<html>
 <head>
-  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PhishGuard AI</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
-    .card { background: #1e293b; padding: 1.25rem; border-radius: 12px; margin-bottom: 1rem; }
-    input, button { width: 100%; padding: 0.7rem; margin-top: 0.5rem; border-radius: 8px; border: 1px solid #334155; box-sizing: border-box; }
-    input { background: #0f172a; color: #f8fafc; }
-    button { background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
-    a { color: #38bdf8; }
-    pre { background: #0f172a; padding: 0.75rem; border-radius: 8px; overflow-x: auto; }
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
+    .wrap { max-width: 540px; margin: 0 auto; }
+    .card { background: #1e293b; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+    input[type=text], input[type=file] { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; margin-bottom: 12px; }
+    button { width: 100%; padding: 12px; border: 0; border-radius: 8px; background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
+    a { color: #7dd3fc; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #0f172a; padding: 12px; border-radius: 8px; }
+    .err { color: #fca5a5; }
   </style>
 </head>
 <body>
-  <h1>PhishGuard AI</h1>
-  <p>Active model: <strong>{{ model_name }}</strong> | <a href="/admin">Admin Logs</a> | <a href="/admin/export">Export CSV</a></p>
+  <div class="wrap">
+    <h1>PhishGuard AI</h1>
+    <p>Active model: <strong>{{ model_name }}</strong> | <a href="/admin">Admin Logs</a> | <a href="/admin/export">Export CSV</a></p>
 
-  <div class="card">
-    <h3>Scan URL</h3>
-    <form method="post" action="/scan">
-      <input type="text" name="url" placeholder="https://example.com/login" required>
-      <button type="submit">Analyze URL</button>
-    </form>
-  </div>
+    <div class="card">
+      <h2>Scan URL</h2>
+      <form id="url-form">
+        <input type="text" id="url-input" placeholder="https://example.com/login" required>
+        <button type="submit">Analyze URL</button>
+      </form>
+    </div>
 
-  <div class="card">
-    <h3>Scan QR Code Image</h3>
-    <form method="post" action="/scan-qr" enctype="multipart/form-data">
-      <input type="file" name="qr_image" accept="image/*" required>
-      <button type="submit">Decode & Analyze QR</button>
-    </form>
-  </div>
+    <div class="card">
+      <h2>Scan QR Code Image</h2>
+      <form id="qr-form" enctype="multipart/form-data">
+        <input type="file" id="qr-file" accept="image/*" required>
+        <button type="submit">Decode &amp; Analyze QR</button>
+      </form>
+    </div>
 
-  {% if result %}
-  <div class="card">
-    <h3>Result</h3>
-    <pre>{{ result | tojson(indent=2) }}</pre>
+    <div class="card">
+      <h2>Result</h2>
+      <pre id="result">No scan yet.</pre>
+    </div>
   </div>
-  {% endif %}
+  <script>
+    const resultEl = document.getElementById("result");
+    document.getElementById("url-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const url = document.getElementById("url-input").value.trim();
+      const res = await fetch("/scan", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({url})
+      });
+      const data = await res.json();
+      resultEl.className = res.ok ? "" : "err";
+      resultEl.textContent = JSON.stringify(data, null, 2);
+    });
+
+    document.getElementById("qr-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const file = document.getElementById("qr-file").files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/scan-qr", { method: "POST", body: fd });
+      const data = await res.json();
+      resultEl.className = res.ok ? "" : "err";
+      resultEl.textContent = JSON.stringify(data, null, 2);
+    });
+  </script>
 </body>
-</html>
-"""
-
-
-@app.get("/")
-def index():
-    return render_template_string(INDEX_HTML, model_name=BUNDLE.get("model_name", "unknown"), result=None)
+</html>"""
 
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "model": BUNDLE.get("model_name", "unknown")})
+    return jsonify({"status": "ok", "model": MODEL_NAME})
+
+
+@app.get("/")
+def index():
+    _init_db()
+    return render_template_string(INDEX_HTML, model_name=MODEL_NAME)
 
 
 @app.post("/scan")
 def scan_url():
-    raw_url = (request.form.get("url") or (request.get_json(silent=True) or {}).get("url") or "").strip()
-    if not raw_url:
-        return jsonify({"error": "url is required"}), 400
-    result = _predict_url(raw_url)
-    _log_scan("url", raw_url, result["label"], result["risk_score"])
-    if request.is_json:
-        return jsonify(result)
-    return render_template_string(INDEX_HTML, model_name=BUNDLE.get("model_name", "unknown"), result=result)
+    payload = request.get_json(silent=True) or {}
+    url = (payload.get("url") or request.form.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "missing_url"}), 400
+
+    pred = _predict_url(url)
+    _log_scan("url", pred["url"], pred["label"], pred["risk_score"], pred["model_name"])
+    return jsonify(pred)
 
 
 @app.post("/scan-qr")
 def scan_qr():
-    upload = request.files.get("qr_image")
-    if not upload:
-        return jsonify({"error": "qr_image is required"}), 400
-    decoded = _decode_qr_bytes(upload.read())
+    upload = request.files.get("file") or request.files.get("qr")
+    if upload is None:
+        return jsonify({"error": "missing_file"}), 400
+
+    file_bytes = upload.read()
+    decoded = _decode_qr_bytes(file_bytes)
     if not decoded:
-        result = {"error": "Could not decode QR code in uploaded image."}
-        return render_template_string(INDEX_HTML, model_name=BUNDLE.get("model_name", "unknown"), result=result), 400
-    result = _predict_url(decoded)
-    result["decoded_from_qr"] = decoded
-    _log_scan("qr", decoded, result["label"], result["risk_score"])
-    return render_template_string(INDEX_HTML, model_name=BUNDLE.get("model_name", "unknown"), result=result)
+        return jsonify({"error": "qr_decode_failed", "detail": "Could not read QR code image."}), 400
+
+    lower = decoded.lower()
+    if lower.startswith("upi://"):
+        payload = {
+            "decoded_from_qr": decoded,
+            "label": "non_url_payment_qr",
+            "risk_score": None,
+            "note": "UPI payment QR detected; URL phishing model skipped.",
+        }
+        _log_scan("qr", decoded, "non_url_payment_qr", 0.0, "rule (upi_guard)")
+        return jsonify(payload)
+
+    pred = _predict_url(decoded)
+    _log_scan("qr", decoded, pred["label"], pred["risk_score"], pred["model_name"])
+    return jsonify({"decoded_from_qr": decoded, **pred})
 
 
 @app.get("/admin")
-def admin():
-    admin_key = os.environ.get("ADMIN_KEY")
-    if admin_key and request.args.get("key") != admin_key:
-        return Response("Unauthorized", status=401)
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        "SELECT id, created_at, source, target, label, risk_score, model_name FROM scan_logs ORDER BY id DESC LIMIT 200"
-    ).fetchall()
-    conn.close()
-    html = [
-        "<h2>PhishGuard Admin Logs</h2>",
-        '<p><a href="/">Back to Scanner</a> | <a href="/admin/export">Export CSV</a></p>',
-        "<table border='1' cellpadding='6' cellspacing='0'>",
-        "<tr><th>ID</th><th>Time (UTC)</th><th>Source</th><th>Target</th><th>Label</th><th>Risk</th><th>Model</th></tr>",
-    ]
-    for r in rows:
-        html.append(
-            f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td><td>{r[4]}</td><td>{r[5]}</td><td>{r[6]}</td></tr>"
-        )
-    html.append("</table>")
-    return "".join(html)
+def admin_logs():
+    if not _check_admin_auth():
+        return jsonify({"error": "unauthorized"}), 401
 
+    _init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, created_utc, source, target, label, risk_score, model_name
+            FROM scan_logs
+            ORDER BY id DESC
+            LIMIT 200
+            """
+        ).fetchall()
 
-@app.get("/admin/export")
-def admin_export():
-    admin_key = os.environ.get("ADMIN_KEY")
-    if admin_key and request.args.get("key") != admin_key:
-        return Response("Unauthorized", status=401)
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        "SELECT id, created_at, source, target, label, risk_score, model_name FROM scan_logs ORDER BY id DESC"
-    ).fetchall()
-    conn.close()
-
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["id", "created_at", "source", "target", "label", "risk_score", "model_name"])
-    writer.writerows(rows)
-    return Response(
-        buf.getvalue(),
-        mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=scan_logs.csv"},
+    html_rows = "\n".join(
+        f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td>"
+        f"<td>{r[4]}</td><td>{r[5]}</td><td>{r[6]}</td></tr>"
+        for r in rows
+    )
+    return render_template_string(
+        """<!doctype html>
+        <html><head><title>PhishGuard Admin Logs</title></head>
+        <body style="font-family:system-ui,sans-serif;padding:20px;">
+          <h1>PhishGuard Admin Logs</h1>
+          <p><a href="/">Back to Scanner</a> | <a href="/admin/export">Export CSV</a></p>
+          <table border="1" cellpadding="6" cellspacing="0">
+            <thead>
+              <tr><th>ID</th><th>Time (UTC)</th><th>Source</th><th>Target</th><th>Label</th><th>Risk</th><th>Model</th></tr>
+            </thead>
+            <tbody>{{ html_rows|safe }}</tbody>
+          </table>
+        </body></html>""",
+        html_rows=html_rows,
     )
 
 
+@app.get("/admin/export")
+def export_csv():
+    if not _check_admin_auth():
+        return jsonify({"error": "unauthorized"}), 401
+
+    _init_db()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "created_utc", "source", "target", "label", "risk_score", "model_name"])
+
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, created_utc, source, target, label, risk_score, model_name
+            FROM scan_logs
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        writer.writerows(rows)
+
+    mem = io.BytesIO(buf.getvalue().encode("utf-8"))
+    mem.seek(0)
+    return send_file(mem, mimetype="text/csv", as_attachment=True, download_name="scan_logs.csv")
+
+
+@app.errorhandler(500)
+def handle_500(exc):
+    tb = traceback.format_exc()
+    print(tb, file=sys.stderr, flush=True)
+    if request.is_json or request.path.startswith("/scan"):
+        return jsonify({"error": "internal_server_error", "detail": str(exc)}), 500
+    return Response(f"<pre>{tb}</pre>", status=500, mimetype="text/html")
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    _init_db()
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
