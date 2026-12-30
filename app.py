@@ -1,4 +1,5 @@
 import csv
+import hmac
 import io
 import os
 import sqlite3
@@ -15,6 +16,9 @@ app = Flask(__name__)
 
 DB_PATH = os.environ.get("SCAN_DB_PATH", "scan_logs.db")
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+ADMIN_PATH = "/" + os.environ.get("ADMIN_PATH", "admin").strip("/")
+if ADMIN_PATH == "/":
+    ADMIN_PATH = "/admin"
 
 MODEL_NAME = "Random Forest (runtime fallback)"
 
@@ -223,7 +227,7 @@ def _check_admin_auth() -> bool:
     if not ADMIN_KEY:
         return True
     provided = request.args.get("key") or request.headers.get("X-Admin-Key", "")
-    return provided == ADMIN_KEY
+    return hmac.compare_digest(provided, ADMIN_KEY)
 
 
 INDEX_HTML = """<!doctype html>
@@ -234,18 +238,23 @@ INDEX_HTML = """<!doctype html>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
     .wrap { max-width: 540px; margin: 0 auto; }
+    .sub { color: #94a3b8; margin-top: -6px; margin-bottom: 18px; font-size: 0.95rem; }
     .card { background: #1e293b; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
     input[type=text], input[type=file] { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; margin-bottom: 12px; }
     button { width: 100%; padding: 12px; border: 0; border-radius: 8px; background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
-    a { color: #7dd3fc; }
-    pre { white-space: pre-wrap; word-break: break-word; background: #0f172a; padding: 12px; border-radius: 8px; }
-    .err { color: #fca5a5; }
+    .result-box { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 14px; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 0.85rem; margin-bottom: 10px; }
+    .badge.safe { background: #14532d; color: #dcfce7; }
+    .badge.danger { background: #7f1d1d; color: #fee2e2; }
+    .badge.info { background: #1e3a8a; color: #dbeafe; }
+    .row { margin: 6px 0; word-break: break-word; line-height: 1.4; }
+    .muted { color: #94a3b8; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>PhishGuard AI</h1>
-    <p>Active model: <strong>{{ model_name }}</strong> | <a href="/admin">Admin Logs</a> | <a href="/admin/export">Export CSV</a></p>
+    <p class="sub">Engine: <strong>{{ model_name }}</strong></p>
 
     <div class="card">
       <h2>Scan URL</h2>
@@ -265,34 +274,85 @@ INDEX_HTML = """<!doctype html>
 
     <div class="card">
       <h2>Result</h2>
-      <pre id="result">No scan yet.</pre>
+      <div id="result" class="result-box">
+        <span class="muted">No scan yet.</span>
+      </div>
     </div>
   </div>
   <script>
     const resultEl = document.getElementById("result");
+
+    function renderResult(data, ok) {
+      if (!data || typeof data !== "object") {
+        resultEl.innerHTML = `<div class="badge danger">Error</div><div class="row">Unexpected response.</div>`;
+        return;
+      }
+
+      if (!ok || data.error) {
+        const msg = data.detail || data.error || "Scan failed.";
+        resultEl.innerHTML = `<div class="badge danger">Error</div><div class="row" id="res-err"></div>`;
+        document.getElementById("res-err").textContent = String(msg);
+        return;
+      }
+
+      const label = String(data.label || "unknown").toLowerCase();
+      let badgeClass = "badge info";
+      let title = "Notice";
+      if (label === "safe") {
+        badgeClass = "badge safe";
+        title = "Safe";
+      } else if (label === "phishing") {
+        badgeClass = "badge danger";
+        title = "Suspicious / Phishing";
+      } else if (label === "non_url_payment_qr") {
+        badgeClass = "badge info";
+        title = "UPI Payment QR";
+      }
+
+      const scoreText = (typeof data.risk_score === "number")
+        ? `${Math.round(data.risk_score * 100)}% (${data.risk_score})`
+        : "Skipped";
+      const sourceText = data.decoded_from_qr ? "QR Code" : "Direct URL";
+      const targetText = data.url || data.decoded_from_qr || "";
+      const engineText = data.model_name || data.note || "Rule guard";
+
+      resultEl.innerHTML = `
+        <div class="${badgeClass}">${title}</div>
+        <div class="row"><strong>Target:</strong> <span id="res-target"></span></div>
+        <div class="row"><strong>Risk Score:</strong> <span id="res-score"></span></div>
+        <div class="row"><strong>Source:</strong> <span id="res-source"></span></div>
+        <div class="row"><strong>Engine:</strong> <span id="res-engine"></span></div>
+      `;
+
+      document.getElementById("res-target").textContent = targetText;
+      document.getElementById("res-score").textContent = scoreText;
+      document.getElementById("res-source").textContent = sourceText;
+      document.getElementById("res-engine").textContent = engineText;
+    }
+
     document.getElementById("url-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      resultEl.innerHTML = `<span class="muted">Analyzing URL...</span>`;
       const url = document.getElementById("url-input").value.trim();
       const res = await fetch("/scan", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({url})
       });
-      const data = await res.json();
-      resultEl.className = res.ok ? "" : "err";
-      resultEl.textContent = JSON.stringify(data, null, 2);
+      const data = await res.json().catch(() => ({error: "invalid_json"}));
+      renderResult(data, res.ok);
     });
 
     document.getElementById("qr-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      resultEl.innerHTML = `<span class="muted">Decoding &amp; analyzing QR...</span>`;
       const file = document.getElementById("qr-file").files[0];
       if (!file) return;
       const fd = new FormData();
       fd.append("file", file);
       const res = await fetch("/scan-qr", { method: "POST", body: fd });
-      const data = await res.json();
-      resultEl.className = res.ok ? "" : "err";
-      resultEl.textContent = JSON.stringify(data, null, 2);
+      const data = await res.json().catch(() => ({error: "invalid_json"}));
+      renderResult(data, res.ok);
     });
   </script>
 </body>
@@ -349,7 +409,7 @@ def scan_qr():
     return jsonify({"decoded_from_qr": decoded, **pred})
 
 
-@app.get("/admin")
+@app.get(ADMIN_PATH)
 def admin_logs():
     if not _check_admin_auth():
         return jsonify({"error": "unauthorized"}), 401
@@ -370,12 +430,16 @@ def admin_logs():
         f"<td>{r[4]}</td><td>{r[5]}</td><td>{r[6]}</td></tr>"
         for r in rows
     )
+    export_url = f"{ADMIN_PATH}/export"
+    if ADMIN_KEY:
+        export_url = f"{export_url}?key={ADMIN_KEY}"
+
     return render_template_string(
         """<!doctype html>
         <html><head><title>PhishGuard Admin Logs</title></head>
         <body style="font-family:system-ui,sans-serif;padding:20px;">
           <h1>PhishGuard Admin Logs</h1>
-          <p><a href="/">Back to Scanner</a> | <a href="/admin/export">Export CSV</a></p>
+          <p><a href="/">Back to Scanner</a> | <a href="{{ export_url }}">Export CSV</a></p>
           <table border="1" cellpadding="6" cellspacing="0">
             <thead>
               <tr><th>ID</th><th>Time (UTC)</th><th>Source</th><th>Target</th><th>Label</th><th>Risk</th><th>Model</th></tr>
@@ -384,10 +448,11 @@ def admin_logs():
           </table>
         </body></html>""",
         html_rows=html_rows,
+        export_url=export_url,
     )
 
 
-@app.get("/admin/export")
+@app.get(f"{ADMIN_PATH}/export")
 def export_csv():
     if not _check_admin_auth():
         return jsonify({"error": "unauthorized"}), 401
@@ -425,3 +490,4 @@ if __name__ == "__main__":
     _init_db()
     port = int(os.environ.get("PORT", "5000"))
     app.run(host="0.0.0.0", port=port)
+
