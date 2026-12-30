@@ -1,24 +1,39 @@
 import csv
+import hashlib
 import hmac
 import io
 import os
 import sqlite3
 import sys
+import time
 import traceback
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import numpy as np
-from flask import Flask, Response, jsonify, render_template_string, request, send_file
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    make_response,
+    redirect,
+    render_template_string,
+    request,
+    send_file,
+)
 from sklearn.ensemble import RandomForestClassifier
 
 app = Flask(__name__)
 
 DB_PATH = os.environ.get("SCAN_DB_PATH", "scan_logs.db")
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+SECRET_KEY = os.environ.get("SECRET_KEY") or ADMIN_KEY or "phishguard-dev-secret"
 ADMIN_PATH = "/" + os.environ.get("ADMIN_PATH", "admin").strip("/")
 if ADMIN_PATH == "/":
     ADMIN_PATH = "/admin"
+
+ADMIN_COOKIE_NAME = "pg_admin_auth"
+ADMIN_COOKIE_TTL = 60 * 60 * 8  # 8 hours
 
 MODEL_NAME = "Random Forest (runtime fallback)"
 
@@ -223,11 +238,36 @@ def _decode_qr_bytes(file_bytes: bytes) -> str | None:
     return None
 
 
+def _sign_admin_token(exp_ts: int) -> str:
+    msg = f"admin:{exp_ts}".encode("utf-8")
+    sig = hmac.new(SECRET_KEY.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"{exp_ts}.{sig}"
+
+
+def _has_valid_admin_cookie() -> bool:
+    if not ADMIN_KEY:
+        return True
+    token = request.cookies.get(ADMIN_COOKIE_NAME, "")
+    if "." not in token:
+        return False
+    exp_str, sig = token.split(".", 1)
+    try:
+        exp_ts = int(exp_str)
+    except ValueError:
+        return False
+    if exp_ts < int(time.time()):
+        return False
+    expected = _sign_admin_token(exp_ts).split(".", 1)[1]
+    return hmac.compare_digest(sig, expected)
+
+
 def _check_admin_auth() -> bool:
     if not ADMIN_KEY:
         return True
-    provided = request.args.get("key") or request.headers.get("X-Admin-Key", "")
-    return hmac.compare_digest(provided, ADMIN_KEY)
+    if _has_valid_admin_cookie():
+        return True
+    header_key = request.headers.get("X-Admin-Key", "")
+    return bool(header_key) and hmac.compare_digest(header_key, ADMIN_KEY)
 
 
 INDEX_HTML = """<!doctype html>
@@ -359,6 +399,33 @@ INDEX_HTML = """<!doctype html>
 </html>"""
 
 
+ADMIN_LOGIN_HTML = """<!doctype html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin Login — PhishGuard AI</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }
+    .box { max-width: 380px; margin: 48px auto; background: #1e293b; padding: 22px; border-radius: 12px; }
+    input[type=password] { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; margin: 12px 0; }
+    button { width: 100%; padding: 11px; border: 0; border-radius: 8px; background: #38bdf8; color: #0f172a; font-weight: 700; cursor: pointer; }
+    .err { color: #fca5a5; margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Admin Access</h2>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <form method="post">
+      <label for="pw">Password</label>
+      <input id="pw" type="password" name="password" autocomplete="current-password" required>
+      <button type="submit">Unlock Logs</button>
+    </form>
+  </div>
+</body>
+</html>"""
+
+
 @app.get("/health")
 def health():
     return jsonify({"status": "ok", "model": MODEL_NAME})
@@ -409,10 +476,27 @@ def scan_qr():
     return jsonify({"decoded_from_qr": decoded, **pred})
 
 
-@app.get(ADMIN_PATH)
+@app.route(ADMIN_PATH, methods=["GET", "POST"])
 def admin_logs():
-    if not _check_admin_auth():
-        return jsonify({"error": "unauthorized"}), 401
+    if ADMIN_KEY and request.method == "POST":
+        submitted = request.form.get("password", "")
+        if hmac.compare_digest(submitted, ADMIN_KEY):
+            exp_ts = int(time.time()) + ADMIN_COOKIE_TTL
+            resp = make_response(redirect(ADMIN_PATH))
+            resp.set_cookie(
+                ADMIN_COOKIE_NAME,
+                _sign_admin_token(exp_ts),
+                max_age=ADMIN_COOKIE_TTL,
+                httponly=True,
+                samesite="Lax",
+                path=ADMIN_PATH,
+                secure=request.is_secure,
+            )
+            return resp
+        return render_template_string(ADMIN_LOGIN_HTML, error="Invalid password."), 401
+
+    if ADMIN_KEY and not _has_valid_admin_cookie():
+        return render_template_string(ADMIN_LOGIN_HTML, error=None), 401
 
     _init_db()
     with sqlite3.connect(DB_PATH) as conn:
@@ -431,15 +515,14 @@ def admin_logs():
         for r in rows
     )
     export_url = f"{ADMIN_PATH}/export"
-    if ADMIN_KEY:
-        export_url = f"{export_url}?key={ADMIN_KEY}"
+    logout_url = f"{ADMIN_PATH}/logout"
 
     return render_template_string(
         """<!doctype html>
         <html><head><title>PhishGuard Admin Logs</title></head>
         <body style="font-family:system-ui,sans-serif;padding:20px;">
           <h1>PhishGuard Admin Logs</h1>
-          <p><a href="/">Back to Scanner</a> | <a href="{{ export_url }}">Export CSV</a></p>
+          <p><a href="/">Back to Scanner</a> | <a href="{{ export_url }}">Export CSV</a> | <a href="{{ logout_url }}">Logout</a></p>
           <table border="1" cellpadding="6" cellspacing="0">
             <thead>
               <tr><th>ID</th><th>Time (UTC)</th><th>Source</th><th>Target</th><th>Label</th><th>Risk</th><th>Model</th></tr>
@@ -449,7 +532,15 @@ def admin_logs():
         </body></html>""",
         html_rows=html_rows,
         export_url=export_url,
+        logout_url=logout_url,
     )
+
+
+@app.get(f"{ADMIN_PATH}/logout")
+def admin_logout():
+    resp = make_response(redirect(ADMIN_PATH))
+    resp.delete_cookie(ADMIN_COOKIE_NAME, path=ADMIN_PATH)
+    return resp
 
 
 @app.get(f"{ADMIN_PATH}/export")
@@ -490,4 +581,3 @@ if __name__ == "__main__":
     _init_db()
     port = int(os.environ.get("PORT", "5000"))
     app.run(host="0.0.0.0", port=port)
-
