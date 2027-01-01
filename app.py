@@ -140,9 +140,9 @@ def _build_fallback_model() -> RandomForestClassifier:
         "http://support-confirm-id.cf/auth",
     ]
     labels = [0] * 8 + [1] * 8
-    X = np.array([_extract_feature_map(u) for u in samples], dtype=object)
     X_arr = np.array(
-        [[row[name] for name in FEATURE_COLUMNS] for row in X], dtype=np.float64
+        [[_extract_feature_map(u)[name] for name in FEATURE_COLUMNS] for u in samples],
+        dtype=np.float64,
     )
     clf = RandomForestClassifier(n_estimators=80, random_state=42)
     clf.fit(X_arr, labels)
@@ -585,4 +585,4 @@ def scan_qr():
     file_bytes = upload.read()
     decoded = _decode_qr_bytes(file_bytes)
     if not decoded:
-        return jsonify({"error": "qr_decode_failed", "detai
+        return jsonify({"error": "qr_decode_failed", "detail": "Could not read QR code image."}), 400
