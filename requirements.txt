@@ -1,9 +1,9 @@
 flask
 gunicorn
-joblib
-scikit-learn
+joblib==1.6.0
+scikit-learn==1.6.1
 pandas
-numpy
+numpy==2.4.6
 zxing-cpp
 pillow
 opencv-python-headless
