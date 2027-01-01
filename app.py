@@ -7,9 +7,13 @@ import sqlite3
 import sys
 import time
 import traceback
+import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
+import joblib
 import numpy as np
 from flask import (
     Flask,
@@ -35,7 +39,13 @@ if ADMIN_PATH == "/":
 ADMIN_COOKIE_NAME = "pg_admin_auth"
 ADMIN_COOKIE_TTL = 60 * 60 * 8  # 8 hours
 
-MODEL_NAME = "Random Forest (runtime fallback)"
+MODEL_BUNDLE_PATH = Path(
+    os.environ.get("MODEL_BUNDLE_PATH", "models/phishing_bundle_v1.joblib")
+)
+MODEL_BUNDLE_URL = os.environ.get("MODEL_BUNDLE_URL", "").strip()
+REQUIRE_BUNDLE = os.environ.get("REQUIRE_BUNDLE", "1").strip() == "1"
+
+FALLBACK_MODEL_NAME = "Random Forest (runtime fallback)"
 
 FEATURE_COLUMNS = [
     "url_len",
@@ -64,8 +74,21 @@ SUSPICIOUS_KEYWORDS = (
     "auth",
 )
 
+MODEL_RUNTIME: dict[str, Any] = {
+    "model": None,
+    "feature_names": None,
+    "threshold": 0.5,
+    "model_name": FALLBACK_MODEL_NAME,
+    "sklearn_version": None,
+    "comparison": None,
+    "source": "uninitialized",
+    "error": None,
+}
 
-def _extract_features(url: str) -> list[float]:
+MODEL_NAME = FALLBACK_MODEL_NAME
+
+
+def _extract_feature_map(url: str) -> dict[str, float]:
     raw = (url or "").strip()
     lower = raw.lower()
     parsed = urlparse(lower if "://" in lower else f"http://{lower}")
@@ -75,18 +98,24 @@ def _extract_features(url: str) -> list[float]:
     tld = f".{parts[-1]}" if len(parts) >= 2 else ""
     is_ip = 1.0 if host.replace(".", "").isdigit() and len(parts) == 4 else 0.0
 
-    return [
-        float(len(raw)),
-        float(len(host)),
-        float(host.count(".")),
-        float(host.count("-")),
-        float(sum(ch.isdigit() for ch in raw)),
-        1.0 if "@" in raw else 0.0,
-        is_ip,
-        1.0 if parsed.scheme == "https" else 0.0,
-        1.0 if tld in SUSPICIOUS_TLDS else 0.0,
-        float(sum(1 for kw in SUSPICIOUS_KEYWORDS if kw in lower)),
-    ]
+    return {
+        "url_len": float(len(raw)),
+        "host_len": float(len(host)),
+        "num_dots": float(host.count(".")),
+        "num_hyphens": float(host.count("-")),
+        "num_digits": float(sum(ch.isdigit() for ch in raw)),
+        "has_at": 1.0 if "@" in raw else 0.0,
+        "has_ip": is_ip,
+        "is_https": 1.0 if parsed.scheme == "https" else 0.0,
+        "suspicious_tld": 1.0 if tld in SUSPICIOUS_TLDS else 0.0,
+        "suspicious_keywords": float(sum(1 for kw in SUSPICIOUS_KEYWORDS if kw in lower)),
+    }
+
+
+def _extract_features(url: str) -> list[float]:
+    fmap = _extract_feature_map(url)
+    names = MODEL_RUNTIME["feature_names"] or FEATURE_COLUMNS
+    return [float(fmap.get(name, 0.0)) for name in names]
 
 
 def _build_fallback_model() -> RandomForestClassifier:
@@ -111,13 +140,83 @@ def _build_fallback_model() -> RandomForestClassifier:
         "http://support-confirm-id.cf/auth",
     ]
     labels = [0] * 8 + [1] * 8
-    X = np.array([_extract_features(u) for u in samples], dtype=np.float64)
+    X = np.array([_extract_feature_map(u) for u in samples], dtype=object)
+    X_arr = np.array(
+        [[row[name] for name in FEATURE_COLUMNS] for row in X], dtype=np.float64
+    )
     clf = RandomForestClassifier(n_estimators=80, random_state=42)
-    clf.fit(X, labels)
+    clf.fit(X_arr, labels)
     return clf
 
 
-MODEL = _build_fallback_model()
+def _download_bundle_if_needed(dest: Path, url: str) -> None:
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    if not url:
+        raise FileNotFoundError(
+            f"Model bundle missing at {dest} and MODEL_BUNDLE_URL is not set."
+        )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(".joblib.tmp")
+    req = urllib.request.Request(url, headers={"User-Agent": "PhishGuardAI/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out:
+        out.write(resp.read())
+    os.replace(tmp_path, dest)
+
+
+def init_model() -> None:
+    global MODEL_NAME
+    try:
+        _download_bundle_if_needed(MODEL_BUNDLE_PATH, MODEL_BUNDLE_URL)
+        bundle = joblib.load(MODEL_BUNDLE_PATH)
+        if not isinstance(bundle, dict) or "model" not in bundle:
+            raise ValueError("Invalid bundle: expected a dict containing 'model'.")
+
+        raw_names = bundle.get("feature_names")
+        feature_names = list(raw_names) if raw_names is not None else None
+
+        MODEL_RUNTIME.update(
+            {
+                "model": bundle["model"],
+                "feature_names": feature_names,
+                "threshold": float(bundle.get("threshold", 0.5)),
+                "model_name": str(bundle.get("model_name", "phishing_bundle_v1")),
+                "sklearn_version": bundle.get("sklearn_version"),
+                "comparison": bundle.get("comparison"),
+                "source": "bundle",
+                "error": None,
+            }
+        )
+        MODEL_NAME = MODEL_RUNTIME["model_name"]
+        print(
+            f"[PhishGuard] ACTIVE MODEL: bundle ({MODEL_NAME}, "
+            f"threshold={MODEL_RUNTIME['threshold']})",
+            flush=True,
+        )
+    except Exception as exc:
+        MODEL_RUNTIME["error"] = str(exc)
+        print(f"[PhishGuard] BUNDLE LOAD FAILED: {exc}", file=sys.stderr, flush=True)
+        if REQUIRE_BUNDLE:
+            raise RuntimeError(
+                f"Strict bundle mode failed to load {MODEL_BUNDLE_PATH}: {exc}"
+            ) from exc
+
+        MODEL_RUNTIME.update(
+            {
+                "model": _build_fallback_model(),
+                "feature_names": None,
+                "threshold": 0.5,
+                "model_name": FALLBACK_MODEL_NAME,
+                "sklearn_version": None,
+                "comparison": None,
+                "source": "fallback",
+            }
+        )
+        MODEL_NAME = FALLBACK_MODEL_NAME
+        print("[PhishGuard] ACTIVE MODEL: fallback", flush=True)
+
+
+init_model()
 
 
 def _init_db() -> None:
@@ -138,7 +237,9 @@ def _init_db() -> None:
         conn.commit()
 
 
-def _log_scan(source: str, target: str, label: str, risk_score: float, model_name: str) -> None:
+def _log_scan(
+    source: str, target: str, label: str, risk_score: float, model_name: str
+) -> None:
     _init_db()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH) as conn:
@@ -157,16 +258,28 @@ def _predict_url(url: str) -> dict:
     if not cleaned:
         raise ValueError("URL is empty")
 
+    if MODEL_RUNTIME["model"] is None:
+        init_model()
+
+    model = MODEL_RUNTIME["model"]
+    threshold = float(MODEL_RUNTIME["threshold"])
     X = np.array([_extract_features(cleaned)], dtype=np.float64)
-    proba = MODEL.predict_proba(X)[0]
-    risk_score = float(proba[1]) if len(proba) > 1 else float(MODEL.predict(X)[0])
-    label = "phishing" if risk_score >= 0.5 else "safe"
+
+    if hasattr(model, "predict_proba"):
+        proba = model.predict_proba(X)[0]
+        risk_score = float(proba[1]) if len(proba) > 1 else float(model.predict(X)[0])
+    else:
+        risk_score = float(model.predict(X)[0])
+
+    label = "phishing" if risk_score >= threshold else "safe"
 
     return {
         "url": cleaned,
         "label": label,
-        "risk_score": round(risk_score, 2),
+        "risk_score": round(risk_score, 4),
+        "threshold": threshold,
         "model_name": MODEL_NAME,
+        "model_source": MODEL_RUNTIME["source"],
     }
 
 
@@ -428,7 +541,21 @@ ADMIN_LOGIN_HTML = """<!doctype html>
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "model": MODEL_NAME})
+    return jsonify(
+        {
+            "status": "ok",
+            "model": MODEL_NAME,
+            "model_source": MODEL_RUNTIME["source"],
+            "threshold": MODEL_RUNTIME["threshold"],
+            "sklearn_version": MODEL_RUNTIME["sklearn_version"],
+            "feature_count": (
+                len(MODEL_RUNTIME["feature_names"])
+                if MODEL_RUNTIME["feature_names"]
+                else None
+            ),
+            "model_error": MODEL_RUNTIME["error"],
+        }
+    )
 
 
 @app.get("/")
@@ -458,126 +585,4 @@ def scan_qr():
     file_bytes = upload.read()
     decoded = _decode_qr_bytes(file_bytes)
     if not decoded:
-        return jsonify({"error": "qr_decode_failed", "detail": "Could not read QR code image."}), 400
-
-    lower = decoded.lower()
-    if lower.startswith("upi://"):
-        payload = {
-            "decoded_from_qr": decoded,
-            "label": "non_url_payment_qr",
-            "risk_score": None,
-            "note": "UPI payment QR detected; URL phishing model skipped.",
-        }
-        _log_scan("qr", decoded, "non_url_payment_qr", 0.0, "rule (upi_guard)")
-        return jsonify(payload)
-
-    pred = _predict_url(decoded)
-    _log_scan("qr", decoded, pred["label"], pred["risk_score"], pred["model_name"])
-    return jsonify({"decoded_from_qr": decoded, **pred})
-
-
-@app.route(ADMIN_PATH, methods=["GET", "POST"])
-def admin_logs():
-    if ADMIN_KEY and request.method == "POST":
-        submitted = request.form.get("password", "")
-        if hmac.compare_digest(submitted, ADMIN_KEY):
-            exp_ts = int(time.time()) + ADMIN_COOKIE_TTL
-            resp = make_response(redirect(ADMIN_PATH))
-            resp.set_cookie(
-                ADMIN_COOKIE_NAME,
-                _sign_admin_token(exp_ts),
-                max_age=ADMIN_COOKIE_TTL,
-                httponly=True,
-                samesite="Lax",
-                path=ADMIN_PATH,
-                secure=request.is_secure,
-            )
-            return resp
-        return render_template_string(ADMIN_LOGIN_HTML, error="Invalid password."), 401
-
-    if ADMIN_KEY and not _has_valid_admin_cookie():
-        return render_template_string(ADMIN_LOGIN_HTML, error=None), 401
-
-    _init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            """
-            SELECT id, created_utc, source, target, label, risk_score, model_name
-            FROM scan_logs
-            ORDER BY id DESC
-            LIMIT 200
-            """
-        ).fetchall()
-
-    html_rows = "\n".join(
-        f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td>"
-        f"<td>{r[4]}</td><td>{r[5]}</td><td>{r[6]}</td></tr>"
-        for r in rows
-    )
-    export_url = f"{ADMIN_PATH}/export"
-    logout_url = f"{ADMIN_PATH}/logout"
-
-    return render_template_string(
-        """<!doctype html>
-        <html><head><title>PhishGuard Admin Logs</title></head>
-        <body style="font-family:system-ui,sans-serif;padding:20px;">
-          <h1>PhishGuard Admin Logs</h1>
-          <p><a href="/">Back to Scanner</a> | <a href="{{ export_url }}">Export CSV</a> | <a href="{{ logout_url }}">Logout</a></p>
-          <table border="1" cellpadding="6" cellspacing="0">
-            <thead>
-              <tr><th>ID</th><th>Time (UTC)</th><th>Source</th><th>Target</th><th>Label</th><th>Risk</th><th>Model</th></tr>
-            </thead>
-            <tbody>{{ html_rows|safe }}</tbody>
-          </table>
-        </body></html>""",
-        html_rows=html_rows,
-        export_url=export_url,
-        logout_url=logout_url,
-    )
-
-
-@app.get(f"{ADMIN_PATH}/logout")
-def admin_logout():
-    resp = make_response(redirect(ADMIN_PATH))
-    resp.delete_cookie(ADMIN_COOKIE_NAME, path=ADMIN_PATH)
-    return resp
-
-
-@app.get(f"{ADMIN_PATH}/export")
-def export_csv():
-    if not _check_admin_auth():
-        return jsonify({"error": "unauthorized"}), 401
-
-    _init_db()
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["id", "created_utc", "source", "target", "label", "risk_score", "model_name"])
-
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            """
-            SELECT id, created_utc, source, target, label, risk_score, model_name
-            FROM scan_logs
-            ORDER BY id ASC
-            """
-        ).fetchall()
-        writer.writerows(rows)
-
-    mem = io.BytesIO(buf.getvalue().encode("utf-8"))
-    mem.seek(0)
-    return send_file(mem, mimetype="text/csv", as_attachment=True, download_name="scan_logs.csv")
-
-
-@app.errorhandler(500)
-def handle_500(exc):
-    tb = traceback.format_exc()
-    print(tb, file=sys.stderr, flush=True)
-    if request.is_json or request.path.startswith("/scan"):
-        return jsonify({"error": "internal_server_error", "detail": str(exc)}), 500
-    return Response(f"<pre>{tb}</pre>", status=500, mimetype="text/html")
-
-
-if __name__ == "__main__":
-    _init_db()
-    port = int(os.environ.get("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port)
+        return jsonify({"error": "qr_decode_failed", "detai
